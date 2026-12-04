@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { commandPaths } from '../hooks/parse'
+import { scanCommand } from '../hooks/parse'
 
 const WHERE = { cwd: '/work/app', home: '/home/test' }
-const paths = (command: string) => commandPaths(command, WHERE).sort()
+const paths = (command: string) => scanCommand(command, WHERE).paths.sort()
+const dirs = (command: string) => scanCommand(command, WHERE).dirs
 
 describe('command text variables', () => {
   test('a plain assignment feeds later references', () => {
@@ -109,5 +110,16 @@ describe('command text skips what it cannot resolve', () => {
 
   test('single quotes keep a dollar literal', () => {
     expect(paths(`d=/tmp/x; echo > '$d'`)).toEqual(['/work/app/$d'])
+  })
+})
+
+describe('folders a command moves into', () => {
+  test('each literal or resolved cd target is named, in order', () => {
+    expect(dirs('cd /tmp/run && ls; cd briefs; D=/tmp/two && cd "$D"')).toEqual(['/tmp/run', '/tmp/run/briefs', '/tmp/two'])
+  })
+
+  test('a cd it cannot resolve names nothing, and later relative cds stay unknown', () => {
+    expect(dirs('cd "$(mktemp -d)" && cd sub')).toEqual([])
+    expect(dirs('cd $UNSET; cd -; cd')).toEqual([])
   })
 })

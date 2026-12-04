@@ -338,8 +338,9 @@ function targetsOf(words: Word[]): Word[] {
   }
 }
 
-export function commandPaths(command: string, where: { cwd: string; home: string }) {
+export function scanCommand(command: string, where: { cwd: string; home: string }) {
   const found: { word: Word; cwd: string | null }[] = []
+  const dirs = new Set<string>()
   const vars: Vars = new Map(where.home === '' ? [] : [['HOME', where.home]])
   let cwd: string | null = where.cwd
   let raws: Raw[] = []
@@ -370,7 +371,10 @@ export function commandPaths(command: string, where: { cwd: string; home: string
       const target = words.slice(1).find(word => word.text !== '--')
       if (target === undefined) cwd = where.home === '' ? null : where.home
       else if (target.isDynamic || target.text === '-' || cwd === null) cwd = null
-      else cwd = resolve(cwd, target.text)
+      else {
+        cwd = resolve(cwd, target.text)
+        dirs.add(cwd)
+      }
       return
     }
     found.push(...targetsOf(words).map(word => ({ word, cwd })))
@@ -404,5 +408,5 @@ export function commandPaths(command: string, where: { cwd: string; home: string
     paths.add(path)
     if (paths.size >= MAX_PATHS) break
   }
-  return [...paths]
+  return { paths: [...paths], dirs: [...dirs] }
 }

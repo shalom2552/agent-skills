@@ -4,7 +4,7 @@ import type { CoreEngineInterface, On } from 'claude-code'
 import type { TdiffKind, TdiffNoText, TdiffOpen, TdiffRow, TdiffShell } from '../types'
 import { diffText } from './diff'
 import { sha } from './hash'
-import { commandPaths } from './parse'
+import { scanCommand } from './parse'
 import { isUnder, normalize, resolve } from './paths'
 import { blob, blobIdOf, changes, guard, prime, shadowFor, ShellOff, snapshot } from './shell'
 import type { Shadow } from './shell'
@@ -40,6 +40,8 @@ type Live = {
   shadow?: Shadow
   shellQueue: Promise<unknown>
   primed: Promise<boolean>
+  known: Map<string, Seen>
+  knownBytes: number
 }
 
 type BaseLoader = () => Promise<Seen>
@@ -62,6 +64,13 @@ export const MAX_WAIT_MS = 8_000
 const BUDGET_MARGIN_MS = 1_500
 export const SWITCH_POLL_MS = 200
 const SWITCH_POLLS = 25
+export const WATCH_DEPTH = 2
+export const WATCH_ENTRIES = 300
+const WATCH_DIRS = 4
+const WATCH_FILE_CAP = 256 * 1024
+const WATCH_READ_BUDGET = 8 * 1024 * 1024
+const WATCH_KNOWN_BYTES = 32 * 1024 * 1024
+const WATCH_SKIPPED = new Set(['.git', '.hg', '.svn', '.jj', 'node_modules', '.venv', 'venv', '__pycache__'])
 
 const live: Live = {
   isShellSlow: false,
@@ -72,6 +81,8 @@ const live: Live = {
   queue: Promise.resolve(),
   shellQueue: Promise.resolve(),
   primed: Promise.resolve(false),
+  known: new Map(),
+  knownBytes: 0,
 }
 
 const noop = () => undefined
@@ -226,6 +237,8 @@ async function adopt($: Engine, id: string) {
   live.files = loaded.files
   live.isShellSlow = loaded.isShellSlow
   live.inflight = new Map()
+  live.known = new Map()
+  live.knownBytes = 0
   const isSaved = await save($).then(
     () => true,
     () => false,
@@ -492,7 +505,110 @@ async function onFileCall<R extends { deny?: string }>($: Engine, next: Waiter, 
   }
 }
 
-type Prepared = { shadow?: Shadow; before?: string; extra: string[]; sessionId?: string }
+type Listing = Map<string, Stat>
+type Watch = { dir: string; before: Listing; bases: Map<string, Seen> }
+
+function isWatchable(dir: string, isShadowed: boolean) {
+  if (dir === '/' || isUnder(live.root, dir) || (isShadowed && isUnder(dir, live.root))) return false
+  if (live.home !== '' && isUnder(live.home, dir)) return false
+  return live.cacheDir === undefined || !(isUnder(dir, live.cacheDir) || isUnder(live.cacheDir, dir))
+}
+
+function watchedDirs(dirs: readonly string[], isShadowed: boolean) {
+  const kept: string[] = []
+  for (const dir of dirs.filter(one => isWatchable(one, isShadowed))) {
+    if (kept.some(held => isUnder(dir, held))) continue
+    kept.splice(0, kept.length, ...kept.filter(held => !isUnder(held, dir)), dir)
+  }
+  return kept.slice(0, WATCH_DIRS)
+}
+
+async function listTree($: Engine, dir: string): Promise<Listing | undefined> {
+  const found: Listing = new Map()
+  let level = [dir]
+  let seen = 0
+  for (let depth = 0; depth <= WATCH_DEPTH && level.length > 0; depth++) {
+    const deeper: string[] = []
+    for (const at of level) {
+      const entries = await $.fs.list(at).catch(() => undefined)
+      if (entries === undefined) {
+        if (at === dir && !(await $.fs.exists(dir).catch(() => true))) return found
+        return undefined
+      }
+      seen += entries.length
+      if (seen > WATCH_ENTRIES) return undefined
+      for (const entry of entries) {
+        const path = `${at}/${entry.name}`
+        if (entry.kind === 'dir' && !WATCH_SKIPPED.has(entry.name)) deeper.push(path)
+        else if (entry.kind === 'file') found.set(path, { mtimeMs: entry.mtimeMs, size: entry.size })
+      }
+    }
+    level = deeper
+  }
+  return found
+}
+
+const sameStat = (a: Stat | null | undefined, b: Stat) => a != null && a.mtimeMs === b.mtimeMs && a.size === b.size
+
+function dropKnown(path: string) {
+  const held = live.known.get(path)
+  if (held === undefined) return
+  live.known.delete(path)
+  live.knownBytes -= held.text?.length ?? 0
+}
+
+function keepKnown(path: string, seen: Seen) {
+  dropKnown(path)
+  live.known.set(path, seen)
+  live.knownBytes += seen.text?.length ?? 0
+  for (const oldest of live.known.keys()) {
+    if (live.knownBytes <= WATCH_KNOWN_BYTES) break
+    dropKnown(oldest)
+  }
+}
+
+async function readKnown($: Engine, path: string, stat: Stat): Promise<Seen> {
+  if (stat.size > WATCH_FILE_CAP) return { snap: { state: 'too-large', sig: `${stat.size}:${stat.mtimeMs}` }, stat, text: null }
+  return readDisk($, path)
+}
+
+async function watchBefore($: Engine, dirs: readonly string[], isShadowed: boolean) {
+  const watches: Watch[] = []
+  for (const dir of watchedDirs(dirs, isShadowed)) {
+    const before = await listTree($, dir)
+    if (before === undefined) continue
+    const stale = [...before].filter(([path, stat]) => !live.files.has(path) && !sameStat(live.known.get(path)?.stat, stat))
+    const bytes = stale.reduce((sum, [, stat]) => sum + Math.min(stat.size, WATCH_FILE_CAP), 0)
+    if (bytes > WATCH_READ_BUDGET) continue
+    for (const [path, stat] of stale) keepKnown(path, await readKnown($, path, stat))
+    const bases = new Map<string, Seen>()
+    for (const path of before.keys()) {
+      const held = live.known.get(path)
+      if (held !== undefined) bases.set(path, held)
+    }
+    watches.push({ dir, before, bases })
+  }
+  return watches
+}
+
+async function watchAfter($: Engine, watches: readonly Watch[]) {
+  const moved = new Map<string, Touch>()
+  for (const { dir, before, bases } of watches) {
+    const after = await listTree($, dir)
+    if (after === undefined) continue
+    for (const path of new Set([...before.keys(), ...after.keys()])) {
+      const was = before.get(path)
+      const now = after.get(path)
+      if (was !== undefined && now !== undefined && sameStat(was, now)) continue
+      const base = was === undefined ? ABSENT : bases.get(path)
+      moved.set(path, base === undefined ? { path } : { path, load: async () => base })
+      dropKnown(path)
+    }
+  }
+  return [...moved.values()]
+}
+
+type Prepared = { shadow?: Shadow; before?: string; extra: string[]; watches: Watch[]; sessionId?: string }
 
 async function prepareBash($: Engine, command: string, ticket: Ticket): Promise<Prepared> {
   const cwd = normalize(await $.session.cwd())
@@ -500,21 +616,26 @@ async function prepareBash($: Engine, command: string, ticket: Ticket): Promise<
   const shadow = live.shadow
   const before = shadow === undefined ? undefined : await shellBefore($, shadow, ticket)
   const isShadowed = before !== undefined
-  const extra = commandPaths(command, { cwd, home: live.home }).filter(
+  const scan = scanCommand(command, { cwd, home: live.home })
+  const extra = scan.paths.filter(
     path => (live.cacheDir === undefined || !isUnder(path, live.cacheDir)) && !(isShadowed && isUnder(path, live.root)),
   )
+  const watches = await watchBefore($, scan.dirs, isShadowed)
   const sessionId = await touch($, extra.map(path => ({ path })), ticket)
-  return { shadow, before, extra, sessionId }
+  return { shadow, before, extra, watches, sessionId }
 }
 
 async function finishBash($: Engine, prepared: Prepared, ticket: Ticket) {
-  const { shadow, before, extra, sessionId } = prepared
+  const { shadow, before, extra, watches, sessionId } = prepared
   const found = shadow !== undefined && before !== undefined ? await shellAfter($, shadow, before) : []
   const inTree = found.filter(change => !extra.includes(change.path))
   if (shadow !== undefined && inTree.length > 0) {
     await touch($, inTree.map(change => ({ path: change.path, load: blobLoader($, shadow, change.baseBlob) })), ticket)
   }
-  await settle($, [...extra, ...inTree.map(change => change.path)], ticket, sessionId)
+  const named = new Set([...extra, ...inTree.map(change => change.path)])
+  const outside = (await watchAfter($, watches)).filter(one => !named.has(one.path))
+  if (outside.length > 0) await touch($, outside, ticket)
+  await settle($, [...named, ...outside.map(one => one.path)], ticket, sessionId)
 }
 
 async function onBash<R extends { deny?: string }>($: Engine, next: Waiter, command: string, run: () => Promise<R>) {

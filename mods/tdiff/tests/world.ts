@@ -29,7 +29,7 @@ export function world(on: On, options: Options = {}) {
     files.set(path, { text, mtimeMs: clock.now(), ...(size === undefined ? {} : { size }) })
   const isDir = (path: string) => [...files.keys()].some(key => key.startsWith(`${path}/`))
 
-  const faults = { fs: false, baseWrites: 0 }
+  const faults = { fs: false, baseWrites: 0, unlisted: new Set<string>() }
   const gates = new Map<string, Promise<void>>()
   const toolRuns: string[] = []
   const gate = (path: string) => {
@@ -57,6 +57,24 @@ export function world(on: On, options: Options = {}) {
     return { value: undefined }
   })
   on('fs.exists', ($, e) => ({ value: files.has(e.path) || isDir(e.path) }))
+  on('fs.list', ($, e) => {
+    if (faults.fs || faults.unlisted.has(e.path)) return { deny: 'broken' }
+    if (!isDir(e.path)) return { deny: `ENOENT: ${e.path}` }
+    const entries = new Map<string, File | null>()
+    for (const [key, file] of files) {
+      if (!key.startsWith(`${e.path}/`)) continue
+      const rest = key.slice(e.path.length + 1)
+      const slash = rest.indexOf('/')
+      entries.set(slash === -1 ? rest : rest.slice(0, slash), slash === -1 ? file : null)
+    }
+    return {
+      value: [...entries].map(([name, file]) =>
+        file === null
+          ? { name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false }
+          : { name, kind: 'file' as const, size: file.size ?? file.text.length, mtimeMs: file.mtimeMs, isLink: false },
+      ),
+    }
+  })
   on('fs.stat', async ($, e) => {
     await gates.get(e.path)
     if (faults.fs) return { deny: 'broken' }

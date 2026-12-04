@@ -2,7 +2,7 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import type { Engine as TestEngine } from 'claude-code/testing'
 
-import { MAX_WAIT_MS, SWITCH_POLL_MS } from '../hooks/core'
+import { MAX_WAIT_MS, SWITCH_POLL_MS, WATCH_ENTRIES } from '../hooks/core'
 import { START, world } from './world'
 
 type World = ReturnType<typeof world>
@@ -592,5 +592,131 @@ describe('command text variables', () => {
     }
     await $.tool.call({ tool: 'Bash', command: 'd=/tmp/demo; echo hi > "$d/notes.txt"; for i in 1; do echo $i > $d/gen/f$i; done' })
     expect(w.rows().map(row => row.path)).toEqual(['/tmp/demo/notes.txt'])
+  })
+})
+
+describe('folders a command moves into', () => {
+  const shown = (w: World) => w.rows().map(row => [row.path, row.kind, row.adds, row.dels]).sort()
+
+  test('a cd outside the root lists what changed there, with bases, whatever wrote it', async ($, on) => {
+    const w = world(on)
+    w.put('/tmp/run/briefs/old.md', lines('a'))
+    w.put('/tmp/run/briefs/same.md', lines('s'))
+    w.put('/tmp/run/gone.md', lines('x', 'y'))
+    await $.session.start({ cwd: w.root, ...START })
+    w.bash.effect = () => {
+      w.put('/tmp/run/briefs/old.md', lines('a', 'b'))
+      w.put('/tmp/run/briefs/new.md', lines('n'))
+      w.files.delete('/tmp/run/gone.md')
+    }
+    await $.tool.call({ tool: 'Bash', command: 'cd /tmp/run && mk() { printf x > "briefs/$1.md"; } && mk new' })
+    expect(shown(w)).toEqual([
+      ['/tmp/run/briefs/new.md', 'added', 1, 0],
+      ['/tmp/run/briefs/old.md', 'modified', 1, 0],
+      ['/tmp/run/gone.md', 'deleted', 0, 2],
+    ])
+  })
+
+  test('a folder the command makes before moving in lists its files as added', async ($, on) => {
+    const w = world(on)
+    await $.session.start({ cwd: w.root, ...START })
+    w.bash.effect = () => {
+      w.put('/tmp/fresh/out/a.txt', lines('a'))
+    }
+    await $.tool.call({ tool: 'Bash', command: "mkdir -p /tmp/fresh && cd /tmp/fresh && python3 - <<'EOF'\nopen('out/a.txt','w')\nEOF" })
+    expect(shown(w)).toEqual([['/tmp/fresh/out/a.txt', 'added', 1, 0]])
+  })
+
+  test('a later command keeps the base the folder had when first seen', async ($, on) => {
+    const w = world(on)
+    w.put('/tmp/run/a.md', lines('one'))
+    await $.session.start({ cwd: w.root, ...START })
+    w.bash.effect = () => {
+      w.put('/tmp/run/a.md', lines('one', 'two'))
+    }
+    await $.tool.call({ tool: 'Bash', command: 'cd /tmp/run && python3 edit.py' })
+    w.bash.effect = () => {
+      w.put('/tmp/run/a.md', lines('one', 'two', 'three'))
+    }
+    await $.tool.call({ tool: 'Bash', command: 'cd /tmp/run && python3 edit.py' })
+    expect(shown(w)).toEqual([['/tmp/run/a.md', 'modified', 2, 0]])
+  })
+
+  test('nested cds walk the outer folder once', async ($, on) => {
+    const w = world(on)
+    w.put('/tmp/run/sub/a.md', lines('one'))
+    await $.session.start({ cwd: w.root, ...START })
+    w.bash.effect = async () => {
+      await w.clock.advance(1)
+      w.put('/tmp/run/sub/a.md', lines('uno'))
+    }
+    await $.tool.call({ tool: 'Bash', command: 'cd /tmp/run && cd sub && python3 edit.py' })
+    expect(shown(w)).toEqual([['/tmp/run/sub/a.md', 'modified', 1, 1]])
+  })
+
+  test('files deeper than the walk are not listed', async ($, on) => {
+    const w = world(on)
+    await $.session.start({ cwd: w.root, ...START })
+    w.bash.effect = () => {
+      w.put('/tmp/run/a/b/near.md', lines('n'))
+      w.put('/tmp/run/a/b/c/far.md', lines('f'))
+    }
+    await $.tool.call({ tool: 'Bash', command: 'mkdir -p /tmp/run && cd /tmp/run && python3 gen.py' })
+    expect(shown(w)).toEqual([['/tmp/run/a/b/near.md', 'added', 1, 0]])
+  })
+
+  test('a folder with too many files is not watched', async ($, on) => {
+    const w = world(on)
+    for (let i = 0; i <= WATCH_ENTRIES; i++) w.put(`/tmp/big/f${i}`, 'x\n')
+    await $.session.start({ cwd: w.root, ...START })
+    w.bash.effect = () => {
+      w.put('/tmp/big/f0', 'y\n')
+    }
+    await $.tool.call({ tool: 'Bash', command: 'cd /tmp/big && python3 edit.py' })
+    expect(w.rows()).toEqual([])
+  })
+
+  test('a subfolder it cannot read skips the watch instead of reading as deleted', async ($, on) => {
+    const w = world(on)
+    w.put('/tmp/run/briefs/a.md', lines('a'))
+    await $.session.start({ cwd: w.root, ...START })
+    w.bash.effect = () => {
+      w.faults.unlisted.add('/tmp/run/briefs')
+    }
+    await $.tool.call({ tool: 'Bash', command: 'cd /tmp/run && chmod 000 briefs' })
+    expect(w.rows()).toEqual([])
+  })
+
+  test('with shadow snapshots off, a cd into a root subfolder is watched', async ($, on) => {
+    const w = world(on, { git: 'missing' })
+    w.put(`${w.root}/src/a.ts`, lines('a'))
+    await $.session.start({ cwd: w.root, ...START })
+    w.bash.effect = () => {
+      w.put(`${w.root}/src/gen.ts`, lines('g'))
+    }
+    await $.tool.call({ tool: 'Bash', command: 'cd src && python3 gen.py' })
+    expect(shown(w)).toEqual([[`${w.root}/src/gen.ts`, 'added', 1, 0]])
+  })
+
+  test('home, the root, its parents and the filesystem root are not walked', async ($, on) => {
+    const w = world(on)
+    await $.session.start({ cwd: w.root, ...START })
+    w.bash.effect = () => {
+      w.put(`${w.home}/notes.txt`, 'hi\n')
+      w.put('/work/side.txt', 'hi\n')
+      w.put('/top.txt', 'hi\n')
+    }
+    await $.tool.call({ tool: 'Bash', command: 'cd ~ && python3 a.py; cd /work && python3 b.py; cd / && python3 c.py' })
+    expect(w.rows()).toEqual([])
+  })
+
+  test('a cd it cannot resolve watches nothing', async ($, on) => {
+    const w = world(on)
+    await $.session.start({ cwd: w.root, ...START })
+    w.bash.effect = () => {
+      w.put('/tmp/run/a.md', 'hi\n')
+    }
+    await $.tool.call({ tool: 'Bash', command: 'cd "$(mktemp -d)" && python3 a.py' })
+    expect(w.rows()).toEqual([])
   })
 })
