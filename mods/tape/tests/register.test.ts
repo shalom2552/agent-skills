@@ -333,7 +333,7 @@ describe('register', () => {
     await $.tool.call({ tool: 'Bash', command: 'ls main' })
 
     const text = textOf(await $.ui.render(PANE))
-    expect(text).toContain('Turn 2 · 1 call ↩ review B')
+    expect(text).toContain('Turn 2 · 1 call · "↩ review B"')
     expect(text).toContain('Turn 1 · 2 calls')
     expect(text).toContain('● Agent a1 review A')
     expect(text).toContain('✓ Agent a2 review B')

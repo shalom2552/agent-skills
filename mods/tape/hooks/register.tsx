@@ -639,7 +639,7 @@ export const register: Register = on => {
           const fail = failedNote(group.filter(isFailed).length, columns)
           const asked = known.find(t => t.n === n)?.prompt ?? ''
           const prompt =
-            columns >= MIN_PROMPT_COLUMNS ? clip(asked, columns - GLYPH - width(head) - width(note) - width(fail) - 1) : ''
+            columns >= MIN_PROMPT_COLUMNS ? clip(asked, columns - GLYPH - width(head) - width(note) - width(fail) - 5) : ''
           return (
             <Box key={`turn-${n}`} flexDirection="column" marginBottom={1}>
               <Box flexDirection="row">
@@ -653,9 +653,12 @@ export const register: Register = on => {
                     {note}
                     {fail}
                   </Text>
-                  <Text italic {...ink(isLit, undefined, true)}>
-                    {prompt.length > 0 ? ` ${prompt}` : ''}
-                  </Text>
+                  {prompt.length > 0 && <Text {...ink(isLit, undefined, true)}> · </Text>}
+                  {prompt.length > 0 && (
+                    <Text italic {...ink(isLit)}>
+                      "{prompt}"
+                    </Text>
+                  )}
                 </Button>
               </Box>
               {isOpen && [...group].reverse().map(renderCall(INDENT))}
