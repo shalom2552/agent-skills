@@ -44,6 +44,7 @@ claude plugin install <mod> --marketplace shalom2552/agent-skills
 | `statusline` | Status line as live pills under the prompt. |
 | `badges` | Badge above the prompt for each active session skill. |
 | `tdiff` | `/tdiff`: a live pane of every file Claude changed this session, with net diffs that survive resume. |
+| `speak` | Play pill under each reply that reads it aloud with a local piper voice. |
 
 ## Themes
 

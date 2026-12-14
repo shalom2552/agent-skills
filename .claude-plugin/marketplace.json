@@ -8,6 +8,7 @@
         { "name": "beat", "source": "./mods/beat" },
         { "name": "statusline", "source": "./mods/statusline" },
         { "name": "badges", "source": "./mods/badges" },
-        { "name": "tdiff", "source": "./mods/tdiff" }
+        { "name": "tdiff", "source": "./mods/tdiff" },
+        { "name": "speak", "source": "./mods/speak" }
     ]
 }

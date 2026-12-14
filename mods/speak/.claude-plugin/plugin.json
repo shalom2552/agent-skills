@@ -1,0 +1,53 @@
+{
+  "name": "speak",
+  "version": "0.3.0",
+  "description": "Play pill under each reply that reads it aloud with a local piper voice.",
+  "author": {
+    "name": "shalom2552"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "auto": {
+      "type": "boolean",
+      "title": "Speak automatically",
+      "description": "Read each reply aloud when it finishes.",
+      "default": false
+    },
+    "voice": {
+      "type": "string",
+      "title": "Voice",
+      "description": "Piper voice that reads replies. Downloaded on first use.",
+      "default": "en_US-amy-medium",
+      "options": [
+        "en_US-amy-medium",
+        "en_US-ryan-medium",
+        "en_US-lessac-medium",
+        "en_US-joe-medium",
+        "en_GB-alba-medium",
+        "en_GB-alan-medium"
+      ]
+    },
+    "speed": {
+      "type": "number",
+      "title": "Speed",
+      "description": "Speech rate, 1 is normal.",
+      "default": 1,
+      "min": 0.5,
+      "max": 2
+    },
+    "volume": {
+      "type": "number",
+      "title": "Volume",
+      "description": "Loudness, 1 is normal.",
+      "default": 1,
+      "min": 0.1,
+      "max": 2
+    },
+    "keepLoaded": {
+      "type": "boolean",
+      "title": "Keep voice loaded",
+      "description": "Start speaking without delay by keeping the voice in memory after first use. Released after ten idle minutes.",
+      "default": false
+    }
+  }
+}
